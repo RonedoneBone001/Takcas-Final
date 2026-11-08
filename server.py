@@ -3,7 +3,6 @@ import os
 import requests
 
 app = Flask(__name__, static_folder=".", static_url_path="")
-# Keep unexpectedly large JSON bodies from consuming excessive memory.
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 PERSONAS = {
@@ -52,16 +51,15 @@ def _build_messages(data):
         persona_key = "taksas"
 
     lang = data.get("lang", "ru")
-    if not isinstance(lang, str):
+    if not isinstance(lang, str) or lang not in ("ru", "en"):
         lang = "ru"
-    lang = lang if lang in ("ru", "en") else "ru"
 
     user_message = data.get("message")
     if not isinstance(user_message, str) or not user_message.strip():
         raise ValueError("Message must be a non-empty string.")
     user_message = user_message.strip()
     if len(user_message) > MAX_MESSAGE_CHARS:
-        raise OverflowError("Message is too long (maximum 12000 characters).")
+        raise OverflowError("Message is too long.")
 
     history = data.get("history", [])
     if not isinstance(history, list):
@@ -106,13 +104,13 @@ def chat():
         return jsonify({"error": str(exc)}), 400
 
     if not OPENROUTER_API_KEY:
-        return jsonify({"error": "The AI provider is not configured on the server."}), 503
+        return jsonify({"error": "API ключ не настроен на сервере."}), 503
 
     payload = {
         "model": MODEL_CODER if persona_key == "coder" else MODEL_CHAT,
         "messages": messages,
         "temperature": 0.9,
-        "max_tokens": 1500,
+        "max_tokens": 4000, # Увеличили лимит, чтобы Кодер не обрубал код
     }
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -120,41 +118,33 @@ def chat():
     }
 
     try:
-        response = requests.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload,
-            timeout=(10, 90),
-        )
-        response.raise_for_status()
+        response = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=(10, 90))
+        
+        # Если OpenRouter вернул ошибку (429, 402 и т.д.)
+        if not response.ok:
+            try:
+                err_data = response.json()
+                # Вытаскиваем настоящий текст ошибки от OpenRouter
+                real_error = err_data.get("error", {}).get("message", str(err_data))
+            except Exception:
+                real_error = response.text or f"HTTP {response.status_code}"
+            return jsonify({"error": real_error}), response.status_code
+
         provider_data = response.json()
         choices = provider_data.get("choices") if isinstance(provider_data, dict) else None
         first_choice = choices[0] if isinstance(choices, list) and choices else None
         provider_message = first_choice.get("message") if isinstance(first_choice, dict) else None
         answer = provider_message.get("content") if isinstance(provider_message, dict) else None
+        
         if not isinstance(answer, str) or not answer.strip():
-            app.logger.warning("OpenRouter returned a response without message content")
-            return jsonify({"error": "The AI provider returned an empty or invalid response."}), 502
+            return jsonify({"error": "Провайдер вернул пустой ответ."}), 502
+            
         return jsonify({"response": answer.strip()})
 
-    except requests.HTTPError as e:
-        if e.response.status_code == 429:
-            return jsonify({"error": "Rate limit exceeded. Please try again later or upgrade the API key."}), 429
-        app.logger.exception("OpenRouter request failed")
-        return jsonify({"error": "The AI provider request failed. Please try again."}), 502
     except requests.Timeout:
-        app.logger.warning("OpenRouter request timed out")
-        return jsonify({"error": "The AI provider timed out. Please try again."}), 504
-    except requests.RequestException:
-        app.logger.exception("OpenRouter request failed")
-        return jsonify({"error": "The AI provider request failed. Please try again."}), 502
-    except (ValueError, TypeError, IndexError, AttributeError):
-        app.logger.exception("OpenRouter returned malformed JSON")
-        return jsonify({"error": "The AI provider returned an invalid response."}), 502
-
-@app.errorhandler(413)
-def request_too_large(_error):
-    return jsonify({"error": "Request body is too large."}), 413
+        return jsonify({"error": "OpenRouter не ответил вовремя. Попробуйте еще раз."}), 504
+    except Exception as e:
+        return jsonify({"error": f"Ошибка сервера: {str(e)}"}), 500
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
